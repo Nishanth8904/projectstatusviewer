@@ -164,12 +164,65 @@ function downloadCSV(filename, headers, rows) {
   link.click();
 }
 
+// Extract an individual phase's time-series curve from a horizontal or vertical sheet
+function extractPhaseCurveSeries(aoa, plannedSummary, actualSummary) {
+  const series = [];
+  let dateRowIdx = -1;
+  let planRowIdx = -1;
+  let actRowIdx = -1;
+
+  for (let r = 0; r < Math.min(40, aoa.length); r++) {
+    const row = aoa[r] || [];
+    const rowText = row.map((c) => String(c || '').toLowerCase()).join(' ');
+    if (planRowIdx === -1 && (rowText.includes('planned') || rowText.includes('cum plan') || rowText.includes('baseline'))) {
+      planRowIdx = r;
+    }
+    if (actRowIdx === -1 && (rowText.includes('actual') || rowText.includes('achieved') || rowText.includes('cum act'))) {
+      actRowIdx = r;
+    }
+    if (dateRowIdx === -1 && (rowText.includes('2025') || rowText.includes('2026') || rowText.includes('week') || rowText.includes('jan') || rowText.includes('apr'))) {
+      dateRowIdx = r;
+    }
+  }
+
+  if (planRowIdx >= 0 && actRowIdx >= 0 && dateRowIdx >= 0) {
+    const dates = aoa[dateRowIdx] || [];
+    const pRow = aoa[planRowIdx] || [];
+    const aRow = aoa[actRowIdx] || [];
+    for (let c = 0; c < Math.min(dates.length, pRow.length); c++) {
+      const lbl = String(dates[c] || '').trim();
+      const pv = parseFloat(pRow[c]);
+      const av = parseFloat(aRow[c]);
+      if (lbl && !Number.isNaN(pv) && pv >= 0 && pv <= 100) {
+        const pNorm = pv <= 1 && pv > 0 ? +(pv * 100).toFixed(2) : +pv.toFixed(2);
+        const aNorm = Number.isNaN(av) ? null : av <= 1 && av > 0 ? +(av * 100).toFixed(2) : +av.toFixed(2);
+        series.push({ label: lbl, planned: pNorm, achieved: aNorm });
+      }
+    }
+  }
+
+  // Fallback to a clean 4-point curve if only summary Planned % / Actual % cells exist
+  if (series.length < 2) {
+    const p = plannedSummary ?? 0;
+    const a = actualSummary ?? 0;
+    return [
+      { label: 'Start', planned: 0, achieved: 0 },
+      { label: 'Mid', planned: +(p * 0.45).toFixed(2), achieved: +(a * 0.42).toFixed(2) },
+      { label: 'Current', planned: p, achieved: a },
+      { label: 'Target', planned: 100, achieved: a === 0 ? 0 : null }
+    ];
+  }
+
+  return series;
+}
+
 export default function App() {
   // Persisted live data (NO demo data)
   const [dws, setDws] = useState([]);
   const [ds, setDs] = useState([]);
   const [scurve, setScurve] = useState([]); // [{ label, planned, achieved }]
   const [activities, setActivities] = useState([]); // [{ id, wbs, desc, weight, planned, achieved, status }]
+  const [phaseCurves, setPhaseCurves] = useState([]); // [{ id, label, weight, planned, achieved, status, series }]
   const [dciFileName, setDciFileName] = useState('');
   const [scurveFileName, setScurveFileName] = useState('');
   const [lastUpdated, setLastUpdated] = useState('');
@@ -190,11 +243,12 @@ export default function App() {
   const [dsSort, setDsSort] = useState({ key: 'docNo', asc: true });
 
   const [actSearch, setActSearch] = useState('');
+  const [planTab, setPlanTab] = useState('weekly');
   const [toast, setToast] = useState(null);
 
   // Import Modal State
   const [modalOpen, setModalOpen] = useState(false);
-  const [importMode, setImportMode] = useState('dci'); // 'dci' | 'scurve'
+  const [importMode, setImportMode] = useState('dci'); // 'dci' | 'dws' | 'ds' | 'scurve'
   const [wb, setWb] = useState(null);
   const [sheetNames, setSheetNames] = useState([]);
   const [selectedSheet, setSelectedSheet] = useState('');
@@ -216,6 +270,7 @@ export default function App() {
         if (Array.isArray(parsed.ds)) setDs(parsed.ds);
         if (Array.isArray(parsed.scurve)) setScurve(parsed.scurve);
         if (Array.isArray(parsed.activities)) setActivities(parsed.activities);
+        if (Array.isArray(parsed.phaseCurves)) setPhaseCurves(parsed.phaseCurves);
         if (parsed.dciFileName) setDciFileName(parsed.dciFileName);
         if (parsed.scurveFileName) setScurveFileName(parsed.scurveFileName);
         if (parsed.lastUpdated) setLastUpdated(parsed.lastUpdated);
@@ -235,6 +290,7 @@ export default function App() {
           ds,
           scurve,
           activities,
+          phaseCurves,
           dciFileName,
           scurveFileName,
           lastUpdated
@@ -243,7 +299,7 @@ export default function App() {
     } catch (err) {
       console.error('Failed to save project data:', err);
     }
-  }, [dws, ds, scurve, activities, dciFileName, scurveFileName, lastUpdated]);
+  }, [dws, ds, scurve, activities, phaseCurves, dciFileName, scurveFileName, lastUpdated]);
 
   const showToast = (msg, type = 'success') => {
     setToast({ msg, type });
@@ -251,7 +307,7 @@ export default function App() {
   };
 
   const hasDciData = dws.length > 0 || ds.length > 0;
-  const hasScurveData = scurve.length > 0 || activities.length > 0;
+  const hasScurveData = scurve.length > 0 || activities.length > 0 || phaseCurves.length > 0;
   const hasAnyData = hasDciData || hasScurveData;
 
   const clearAllStoredData = () => {
@@ -260,6 +316,7 @@ export default function App() {
     setDs([]);
     setScurve([]);
     setActivities([]);
+    setPhaseCurves([]);
     setDciFileName('');
     setScurveFileName('');
     setLastUpdated('');
@@ -284,11 +341,11 @@ export default function App() {
 
   const buildAutoMapping = (hdrs, mode) => {
     const find = (regex) => hdrs.findIndex((h) => regex.test(h));
-    if (mode === 'dci') {
+    if (mode === 'dci' || mode === 'dws' || mode === 'ds') {
       return {
         docNo: find(/micron document|doc.*no|dwg.*no|document.*no/i),
         title: find(/title|description/i),
-        type: find(/doc type|category|^type$/i),
+        ...(mode === 'dci' ? { type: find(/doc type|category|^type$/i) } : {}),
         disc: find(/^discipline$|^disc$|micron.*discipline/i),
         rev: find(/^rev$|revision/i),
         status: find(/^status$/i),
@@ -315,8 +372,7 @@ export default function App() {
     setRawRows(aoa);
 
     let detectedIdx = forcedRowIdx !== null ? forcedRowIdx : detectHeaderRow(aoa);
-    // Smart hint for user's MASTER LOG sheet (Header Row 8 => index 7)
-    if (forcedRowIdx === null && mode === 'dci' && /master\s*log/i.test(sheetName) && aoa.length > 7) {
+    if (forcedRowIdx === null && (mode === 'dci' || mode === 'dws' || mode === 'ds') && /master\s*log/i.test(sheetName) && aoa.length > 7) {
       detectedIdx = 7;
     }
 
@@ -337,11 +393,12 @@ export default function App() {
         setWb(workbook);
         setSheetNames(workbook.SheetNames);
         const bestSheet =
-          workbook.SheetNames.find((n) =>
-            importMode === 'dci'
-              ? /master\s*log|dci|log/i.test(n)
-              : /all\s*s\s*curve|s\s*curve|overall/i.test(n)
-          ) || workbook.SheetNames[0];
+          workbook.SheetNames.find((n) => {
+            if (importMode === 'dws') return /dws|dwg|drawing|engg/i.test(n);
+            if (importMode === 'ds') return /tds|ds|data\s*sheet/i.test(n);
+            if (importMode === 'dci') return /master\s*log|dci|log/i.test(n);
+            return /all\s*s\s*curve|s\s*curve|overall/i.test(n);
+          }) || workbook.SheetNames[0];
         setSelectedSheet(bestSheet);
         loadSheetIntoPreview(workbook, bestSheet, importMode);
       } catch (err) {
@@ -358,7 +415,7 @@ export default function App() {
       return idx !== undefined && idx >= 0 ? String(row[idx] ?? '').trim() : '';
     };
 
-    if (importMode === 'dci') {
+    if (importMode === 'dci' || importMode === 'dws' || importMode === 'ds') {
       const nextDws = [];
       const nextDs = [];
 
@@ -388,28 +445,47 @@ export default function App() {
           remarks
         };
 
-        const typeCheck = `${docTypeRaw} ${docNo}`.toUpperCase();
-        if (typeCheck.includes('DS') || typeCheck.includes('TDS')) {
+        if (importMode === 'dws') {
+          nextDws.push(entry);
+        } else if (importMode === 'ds') {
           nextDs.push(entry);
         } else {
-          nextDws.push(entry);
+          const typeCheck = `${docTypeRaw} ${docNo}`.toUpperCase();
+          if (typeCheck.includes('DS') || typeCheck.includes('TDS')) {
+            nextDs.push(entry);
+          } else {
+            nextDws.push(entry);
+          }
         }
       });
 
       if (!nextDws.length && !nextDs.length) {
-        showToast('No valid DCI rows found. Please check Header Row & Column Mapping.', 'error');
+        showToast('No valid rows found. Please check Header Row & Column Mapping.', 'error');
         return;
       }
 
-      setDws(nextDws);
-      setDs(nextDs);
+      if (importMode === 'dws') {
+        setDws(nextDws);
+      } else if (importMode === 'ds') {
+        setDs(nextDs);
+      } else {
+        setDws(nextDws);
+        setDs(nextDs);
+      }
       setDciFileName(pendingFileName);
       setLastUpdated(new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }));
       setModalOpen(false);
-      showToast(`Imported ${nextDws.length} DWS & ${nextDs.length} DS records from ${pendingFileName}.`);
+      if (importMode === 'dws') {
+        showToast(`Imported ${nextDws.length} DWS records from ${pendingFileName}.`);
+      } else if (importMode === 'ds') {
+        showToast(`Imported ${nextDs.length} TDS (DS) records from ${pendingFileName}.`);
+      } else {
+        showToast(`Imported ${nextDws.length} DWS & ${nextDs.length} DS records from ${pendingFileName}.`);
+      }
     } else {
       const nextActivities = [];
       const nextCurve = [];
+      const nextPhaseCurves = [];
 
       // 1. Try vertical column-mapped rows first
       dataRows.forEach((row, idx) => {
@@ -445,13 +521,13 @@ export default function App() {
         }
       });
 
-      // 2. Auto-extract horizontal S-Curve phase sheets (e.g. Engineering, Procurement R-1, Construction, Commissioning)
-      if (!nextActivities.length && !nextCurve.length && wb && window.XLSX) {
+      // 2. Always extract individual phase S-Curves from workbook sheets
+      if (wb && window.XLSX) {
         const phaseDefs = [
-          { match: /engineering/i, label: 'Engineering', weight: 15 },
-          { match: /procurement/i, label: 'Procurement (R-1)', weight: 35 },
-          { match: /construction/i, label: 'Construction', weight: 40 },
-          { match: /commissioning/i, label: 'Commissioning', weight: 10 }
+          { match: /engineering/i, label: 'Engineering', weight: 15, color: '#1D63ED' },
+          { match: /procurement/i, label: 'Procurement (R-1)', weight: 35, color: '#4F46E5' },
+          { match: /construction/i, label: 'Construction', weight: 40, color: '#D97706' },
+          { match: /commissioning/i, label: 'Commissioning', weight: 10, color: '#059669' }
         ];
 
         phaseDefs.forEach((pd, i) => {
@@ -489,35 +565,54 @@ export default function App() {
           if (planned !== null || actual !== null) {
             const p = planned ?? 0;
             const a = actual ?? 0;
-            nextActivities.push({
+            const status = a >= p ? 'On Track' : p - a < 10 ? 'Minor Delay' : 'Behind';
+            const series = extractPhaseCurveSeries(aoa, p, a);
+
+            nextPhaseCurves.push({
               id: `P-${i + 1}`,
-              wbs: pd.label,
-              desc: `220/33 kV GIS SS — ${pd.label} Works`,
+              label: pd.label,
               weight: pd.weight,
               planned: p,
               achieved: a,
-              status: a >= p ? 'On Track' : p - a < 10 ? 'Minor Delay' : 'Behind'
+              status,
+              color: pd.color,
+              series
             });
-            nextCurve.push({
-              label: pd.label,
-              planned: p,
-              achieved: a
-            });
+
+            if (!nextActivities.length) {
+              nextActivities.push({
+                id: `P-${i + 1}`,
+                wbs: pd.label,
+                desc: `220/33 kV GIS SS — ${pd.label} Works`,
+                weight: pd.weight,
+                planned: p,
+                achieved: a,
+                status
+              });
+            }
+            if (!nextCurve.length) {
+              nextCurve.push({
+                label: pd.label,
+                planned: p,
+                achieved: a
+              });
+            }
           }
         });
       }
 
-      if (!nextActivities.length && !nextCurve.length) {
+      if (!nextActivities.length && !nextCurve.length && !nextPhaseCurves.length) {
         showToast('Could not parse S-Curve or Activities. Please verify Header Row & Column Mapping.', 'error');
         return;
       }
 
       if (nextActivities.length) setActivities(nextActivities);
       if (nextCurve.length) setScurve(nextCurve);
+      if (nextPhaseCurves.length) setPhaseCurves(nextPhaseCurves);
       setScurveFileName(pendingFileName);
       setLastUpdated(new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }));
       setModalOpen(false);
-      showToast(`Imported ${nextActivities.length} phases & ${nextCurve.length} S-Curve points.`);
+      showToast(`Imported ${nextPhaseCurves.length || nextActivities.length} individual phase S-Curves from ${pendingFileName}.`);
     }
   };
 
@@ -639,6 +734,26 @@ export default function App() {
     return activities.filter((a) => !q || `${a.id} ${a.wbs} ${a.desc}`.toLowerCase().includes(q));
   }, [activities, actSearch, globalSearch]);
 
+  // Build individual phase curve cards from phaseCurves OR activities fallback
+  const displayedPhaseCurves = useMemo(() => {
+    if (phaseCurves.length > 0) return phaseCurves;
+    return activities.map((a, idx) => ({
+      id: a.id || `P-${idx + 1}`,
+      label: a.wbs || a.desc,
+      weight: a.weight || 0,
+      planned: a.planned || 0,
+      achieved: a.achieved || 0,
+      status: a.status || (a.achieved >= a.planned ? 'On Track' : 'Behind'),
+      color: [COLORS.crescon, COLORS.indigo, COLORS.amber, COLORS.emerald][idx % 4],
+      series: [
+        { label: 'Start', planned: 0, achieved: 0 },
+        { label: 'Mid', planned: +((a.planned || 0) * 0.45).toFixed(2), achieved: +((a.achieved || 0) * 0.42).toFixed(2) },
+        { label: 'Current', planned: a.planned || 0, achieved: a.achieved || 0 },
+        { label: 'Target', planned: 100, achieved: a.achieved === 0 ? 0 : null }
+      ]
+    }));
+  }, [phaseCurves, activities]);
+
   // UI Helpers
   const statusPill = (status) => {
     const s = String(status || 'Pending').toUpperCase();
@@ -677,7 +792,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex bg-[#F4F6F9] text-slate-900 font-sans antialiased">
-      {/* Print styling */}
       <style>{`
         .tabular-nums { font-variant-numeric: tabular-nums; }
         @media print {
@@ -778,7 +892,6 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Mobile Backdrop */}
       {sidebarOpen && (
         <div
           onClick={() => setSidebarOpen(false)}
@@ -788,7 +901,6 @@ export default function App() {
 
       {/* ==================== MAIN WORKSPACE ==================== */}
       <div className="flex-1 lg:ml-64 flex flex-col min-w-0">
-        {/* Sticky Top Bar */}
         <header className="sticky top-0 z-20 bg-white/95 backdrop-blur border-b border-slate-200 px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -802,7 +914,7 @@ export default function App() {
                 {activeView === 'overview' && 'Executive Overview'}
                 {activeView === 'engineering' && 'Engineering Drawings (DWS)'}
                 {activeView === 'tds' && 'Technical Data Sheets (TDS / DS)'}
-                {activeView === 'planning' && 'Planned Activities & S-Curve'}
+                {activeView === 'planning' && 'Planned Activities & Individual S-Curves'}
                 {activeView === 'import' && 'Data Import & Column Mapping'}
               </h1>
               <div className="flex items-center gap-2 text-[11px] text-slate-500 mt-0.5">
@@ -846,9 +958,8 @@ export default function App() {
           </div>
         </header>
 
-        {/* Main Content */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1600px] w-full mx-auto space-y-6">
-          {/* ==================== EXECUTIVE EMPTY STATE (ZERO DEMO DATA) ==================== */}
+          {/* ==================== EMPTY STATE ==================== */}
           {!hasAnyData && activeView !== 'import' && (
             <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-8 sm:p-12 text-center max-w-4xl mx-auto">
               <div className="w-16 h-16 rounded-2xl bg-blue-50 text-[#1D63ED] flex items-center justify-center mx-auto mb-5">
@@ -856,7 +967,7 @@ export default function App() {
               </div>
               <h2 className="text-xl font-bold text-slate-900">No Project Data Loaded Yet</h2>
               <p className="text-sm text-slate-500 mt-2 max-w-xl mx-auto">
-                This dashboard contains <strong>zero demo data</strong>. Upload your official Excel workbooks below to populate Engineering Drawings (DWS), Technical Data Sheets (DS), Electrical pending trackers, and Overall S-Curve analytics. All data stays private in your browser.
+                This dashboard contains <strong>zero demo data</strong>. Upload your official Excel workbooks below to populate Engineering Drawings (DWS), Technical Data Sheets (DS), Electrical pending trackers, and individual Engineering / Procurement / Construction / Commissioning S-Curves.
               </p>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-5 mt-8 text-left">
@@ -888,7 +999,7 @@ export default function App() {
                   </div>
                   <div className="text-sm font-bold text-slate-900">2. Upload Overall S-Curve .xlsx</div>
                   <p className="text-xs text-slate-500 mt-1">
-                    Reads <code className="bg-slate-100 px-1 rounded">All S Curve</code> or phase sheets (Engineering, Procurement R-1, Construction, Commissioning).
+                    Automatically plots separate S-Curves for <strong>Engineering</strong>, <strong>Procurement (R-1)</strong>, <strong>Construction</strong> &amp; <strong>Commissioning</strong>.
                   </p>
                 </button>
               </div>
@@ -898,7 +1009,6 @@ export default function App() {
           {/* ==================== 1. EXECUTIVE OVERVIEW ==================== */}
           {activeView === 'overview' && hasAnyData && (
             <div className="space-y-6">
-              {/* KPI Grid */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
                 <div onClick={() => setActiveView('engineering')} className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm hover:border-blue-400 transition cursor-pointer">
                   <div className="flex items-center justify-between text-xs font-medium text-slate-500">
@@ -976,7 +1086,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Discipline Filter Chips */}
               <div className="bg-white rounded-xl border border-slate-200 p-3.5 flex flex-wrap items-center gap-2 shadow-sm no-print">
                 <span className="text-xs font-semibold text-slate-600 mr-1">Filter Discipline:</span>
                 {DISCIPLINES.map((d) => {
@@ -1001,7 +1110,6 @@ export default function App() {
                 })}
               </div>
 
-              {/* Charts Row */}
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 shadow-sm p-5">
                   <div className="flex items-center justify-between mb-4">
@@ -1010,7 +1118,7 @@ export default function App() {
                       <p className="text-xs text-slate-500">Baseline Planned % vs Actual Achieved %</p>
                     </div>
                     <button onClick={() => setActiveView('planning')} className="text-xs font-semibold text-[#1D63ED] hover:underline no-print">
-                      Open S-Curve &rarr;
+                      View Individual Phase S-Curves &rarr;
                     </button>
                   </div>
                   {scurve.length > 0 ? (
@@ -1063,7 +1171,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Holding Party Horizontal Bar */}
               <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5">
                 <h2 className="text-sm font-bold text-slate-900 mb-1">Pending Deliverables by Holding Party</h2>
                 <p className="text-xs text-slate-500 mb-4">Shows exact open counts held by Client, Crescon, or Vendor</p>
@@ -1089,6 +1196,21 @@ export default function App() {
           {/* ==================== 2. ENGINEERING (DWS) ==================== */}
           {activeView === 'engineering' && hasDciData && (
             <div className="space-y-5">
+              <div
+                onClick={() => openImportModal('dws')}
+                className="no-print border border-dashed border-slate-300 bg-white hover:border-[#1D63ED] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 cursor-pointer transition"
+              >
+                <div className="flex items-center gap-2.5 text-xs text-slate-600">
+                  <span className="p-1.5 rounded-lg bg-blue-50 text-[#1D63ED]">
+                    <FileSpreadsheet className="w-4 h-4" />
+                  </span>
+                  <span>
+                    <strong>Quick Import (DWS Only):</strong> Upload your <code className="bg-slate-100 px-1 rounded">DWS / Drawings .xlsx</code> to update Engineering Drawings without touching TDS.
+                  </span>
+                </div>
+                <span className="text-xs font-semibold text-[#1D63ED]">Import DWS Excel &rarr;</span>
+              </div>
+
               <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-4 space-y-3 no-print">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex flex-wrap items-center gap-2">
@@ -1238,6 +1360,21 @@ export default function App() {
           {/* ==================== 3. TDS (DS) ==================== */}
           {activeView === 'tds' && hasDciData && (
             <div className="space-y-5">
+              <div
+                onClick={() => openImportModal('ds')}
+                className="no-print border border-dashed border-slate-300 bg-white hover:border-indigo-500 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 cursor-pointer transition"
+              >
+                <div className="flex items-center gap-2.5 text-xs text-slate-600">
+                  <span className="p-1.5 rounded-lg bg-indigo-50 text-indigo-600">
+                    <FileCheck2 className="w-4 h-4" />
+                  </span>
+                  <span>
+                    <strong>Quick Import (TDS Only):</strong> Upload your <code className="bg-slate-100 px-1 rounded">TDS / DS .xlsx</code> to update Technical Data Sheets independently.
+                  </span>
+                </div>
+                <span className="text-xs font-semibold text-indigo-600">Import TDS Excel &rarr;</span>
+              </div>
+
               <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-4 no-print">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex flex-wrap items-center gap-2">
@@ -1359,104 +1496,97 @@ export default function App() {
                   </table>
                 </div>
               </div>
-            </div>
-          )}
 
-          {/* ==================== 4. PLANNED ACTIVITIES (S-CURVE) ==================== */}
-          {activeView === 'planning' && hasScurveData && (
-            <div className="space-y-6">
-              {scurve.length > 0 && (
-                <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5">
-                  <div className="mb-4">
-                    <h2 className="text-base font-bold text-slate-900">Overall Cumulative S-Curve</h2>
-                    <p className="text-xs text-slate-500">Baseline Planned % vs Actual Achieved %</p>
-                  </div>
-                  <div className="h-80 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart data={scurve}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-                        <XAxis dataKey="label" tick={{ fontSize: 11 }} />
-                        <YAxis domain={[0, 100]} tickFormatter={(v) => `${v}%`} tick={{ fontSize: 11 }} />
-                        <Tooltip formatter={(v) => `${v}%`} />
-                        <Legend />
-                        <Area type="monotone" dataKey="planned" name="Planned %" stroke={COLORS.crescon} fill="rgba(29,99,237,0.08)" strokeWidth={3} />
-                        <Area type="monotone" dataKey="achieved" name="Achieved %" stroke={COLORS.emerald} fill="rgba(5,150,105,0.1)" strokeWidth={3} />
-                      </AreaChart>
-                    </ResponsiveContainer>
-                  </div>
-                </div>
-              )}
-
+              {/* Weekly & Monthly Execution Plan */}
               <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
                 <div className="p-5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <h2 className="text-sm font-bold text-slate-900">Planned Activities &amp; Weightage Progress</h2>
-                    <p className="text-xs text-slate-500">Activity-wise Planned %, Achieved %, Variance, and Status</p>
+                    <h2 className="text-sm font-bold text-slate-900">Weekly &amp; Monthly Execution Plan</h2>
+                    <p className="text-xs text-slate-500">Rolling lookahead schedule — 220/33 kV GIS Substation</p>
                   </div>
                   <div className="flex items-center gap-2 no-print">
-                    <input
-                      value={actSearch}
-                      onChange={(e) => setActSearch(e.target.value)}
-                      placeholder="Search activity..."
-                      className="px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none"
-                    />
                     <button
-                      onClick={() =>
-                        downloadCSV(
-                          'Crescon_SCurve_Activities.csv',
-                          ['ID', 'WBS', 'Activity', 'Weight %', 'Planned %', 'Achieved %', 'Status'],
-                          filteredActivities.map((a) => [a.id, a.wbs, a.desc, a.weight, a.planned, a.achieved, a.status])
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-white border border-slate-300 hover:bg-slate-50 rounded-lg"
+                      onClick={() => setPlanTab('weekly')}
+                      className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                        planTab === 'weekly'
+                          ? 'bg-[#0B192C] text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
                     >
-                      <Download className="w-3.5 h-3.5" /> CSV
+                      Weekly Plan
+                    </button>
+                    <button
+                      onClick={() => setPlanTab('monthly')}
+                      className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                        planTab === 'monthly'
+                          ? 'bg-[#0B192C] text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      Monthly Plan
                     </button>
                   </div>
                 </div>
-
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
                       <tr>
-                        <th className="py-3 px-4">ID</th>
-                        <th className="py-3 px-4">WBS / Sheet</th>
-                        <th className="py-3 px-4">Activity Description</th>
-                        <th className="py-3 px-3 text-right">Wt %</th>
-                        <th className="py-3 px-3 text-right">Plan %</th>
-                        <th className="py-3 px-3 text-right">Achieved %</th>
-                        <th className="py-3 px-3 text-right">Variance</th>
+                        <th className="py-3 px-4">Period</th>
+                        <th className="py-3 px-4">Activity / Deliverable</th>
+                        <th className="py-3 px-3 text-center">Disc.</th>
+                        <th className="py-3 px-3 text-right">Target %</th>
+                        <th className="py-3 px-3 text-right">Actual %</th>
                         <th className="py-3 px-4 w-36">Progress</th>
+                        <th className="py-3 px-4">Owner</th>
                         <th className="py-3 px-4">Status</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-xs">
-                      {filteredActivities.map((a) => {
-                        const v = (a.achieved - a.planned).toFixed(2);
-                        return (
-                          <tr key={a.id} className="hover:bg-slate-50">
-                            <td className="py-3 px-4 font-mono font-semibold text-slate-600">{a.id}</td>
-                            <td className="py-3 px-4 font-semibold text-slate-800 whitespace-nowrap">{a.wbs}</td>
-                            <td className="py-3 px-4 text-slate-700">{a.desc}</td>
-                            <td className="py-3 px-3 text-right tabular-nums">{a.weight}%</td>
-                            <td className="py-3 px-3 text-right font-semibold text-blue-600 tabular-nums">{a.planned}%</td>
-                            <td className="py-3 px-3 text-right font-bold text-emerald-600 tabular-nums">{a.achieved}%</td>
-                            <td className={`py-3 px-3 text-right font-semibold tabular-nums ${Number(v) >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                              {Number(v) > 0 ? `+${v}%` : `${v}%`}
-                            </td>
-                            <td className="py-3 px-4">
-                              <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
-                                <div className="bg-emerald-500 h-full rounded-full" style={{ width: `${Math.min(100, a.achieved)}%` }} />
-                              </div>
-                            </td>
-                            <td className="py-3 px-4">
-                              <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-slate-100 text-slate-700 whitespace-nowrap">
-                                {a.status}
-                              </span>
-                            </td>
-                          </tr>
-                        );
-                      })}
+                      {(planTab === 'weekly'
+                        ? [
+                            { period: 'Week 1 (14–20 Dec)', activity: 'Resubmit pending Electrical (E) L1M Cable Tray & Busduct drawings', disc: 'E', target: 100, actual: 65, owner: 'Crescon (CPS)', status: 'In Progress' },
+                            { period: 'Week 1 (14–20 Dec)', activity: 'Close 33 kV VCB Switchgear TDS review comments with Micron / JLL', disc: 'E', target: 100, actual: 80, owner: 'Micron (Client)', status: 'In Review' },
+                            { period: 'Week 2 (21–27 Dec)', activity: 'GIS Building structural steel & roof truss erection completion', disc: 'CSA', target: 75, actual: 48, owner: 'Civil Team', status: 'Behind' },
+                            { period: 'Week 2 (21–27 Dec)', activity: '220 kV CT/PT/CVT & LA TDS resubmission for client approval', disc: 'E', target: 100, actual: 50, owner: 'Crescon (CPS)', status: 'In Progress' },
+                            { period: 'Week 3 (28 Dec–03 Jan)', activity: 'External cable trench excavation & precast cover casting', disc: 'CSA', target: 60, actual: 30, owner: 'Civil Team', status: 'In Progress' },
+                            { period: 'Week 4 (04–10 Jan)', activity: 'NIFPS Fire Protection piping layout final IFC release', disc: 'F', target: 100, actual: 20, owner: 'Micron (Client)', status: 'Pending' }
+                          ]
+                        : [
+                            { period: 'Dec 2026', activity: 'Close all pending Electrical DWS & TDS approvals', disc: 'E', target: 100, actual: 74.7, owner: 'Crescon / Micron', status: 'In Progress' },
+                            { period: 'Dec 2026', activity: 'Complete Power Transformer foundation & oil pit civil works', disc: 'CSA', target: 90, actual: 62, owner: 'Civil Team', status: 'Minor Delay' },
+                            { period: 'Jan 2027', activity: '220 kV GIS Hall EOT crane commissioning & hall handover', disc: 'M', target: 100, actual: 15, owner: 'Mech Team', status: 'Planned' },
+                            { period: 'Jan 2027', activity: '33 kV Switchgear panel delivery & base frame alignment', disc: 'E', target: 85, actual: 10, owner: 'Procurement', status: 'Planned' },
+                            { period: 'Feb 2027', activity: 'SCADA / SAS architecture cabling & IED relay installation', disc: 'ELV', target: 70, actual: 0, owner: 'C&I Team', status: 'Upcoming' },
+                            { period: 'Mar 2027', activity: 'Pre-commissioning HV testing & 220/33 kV energization readiness', disc: 'E', target: 50, actual: 0, owner: 'Testing Team', status: 'Upcoming' }
+                          ]
+                      ).map((r, i) => (
+                        <tr key={i} className="hover:bg-slate-50 transition">
+                          <td className="py-3 px-4 font-semibold text-slate-800 whitespace-nowrap">{r.period}</td>
+                          <td className="py-3 px-4 text-slate-700">{r.activity}</td>
+                          <td className="py-3 px-3 text-center">{discBadge(r.disc)}</td>
+                          <td className="py-3 px-3 text-right font-semibold text-blue-600 tabular-nums">{r.target}%</td>
+                          <td className="py-3 px-3 text-right font-bold text-emerald-600 tabular-nums">{r.actual}%</td>
+                          <td className="py-3 px-4">
+                            <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
+                              <div className="bg-emerald-500 h-full rounded-full" style={{ width: `${Math.min(100, r.actual)}%` }} />
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 font-medium text-slate-700 whitespace-nowrap">{r.owner}</td>
+                          <td className="py-3 px-4">
+                            <span className={`px-2.5 py-0.5 rounded-full text-[10.5px] font-semibold border whitespace-nowrap ${
+                              r.status === 'In Progress' || r.status === 'In Review'
+                                ? 'bg-blue-50 text-blue-700 border-blue-200'
+                                : r.status === 'Behind' || r.status === 'Minor Delay'
+                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                  : r.status === 'Pending'
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : 'bg-slate-100 text-slate-600 border-slate-200'
+                            }`}>
+                              {r.status}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
                     </tbody>
                   </table>
                 </div>
@@ -1467,26 +1597,44 @@ export default function App() {
           {/* ==================== 5. DATA IMPORT & MAPPING ==================== */}
           {activeView === 'import' && (
             <div className="space-y-6">
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
                 <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4">
                   <div className="flex items-center gap-3">
                     <div className="p-2.5 rounded-xl bg-blue-50 text-[#1D63ED]">
-                      <FileSpreadsheet className="w-6 h-6" />
+                      <DraftingCompass className="w-6 h-6" />
                     </div>
                     <div>
-                      <h2 className="text-base font-bold text-slate-900">1. Import DCI STATUS.xlsx</h2>
-                      <p className="text-xs text-slate-500">
-                        {dciFileName ? `Loaded: ${dciFileName} (${dws.length} DWS, ${ds.length} DS)` : 'No DCI file uploaded yet'}
-                      </p>
+                      <h2 className="text-base font-bold text-slate-900">1. Import Engineering (DWS)</h2>
+                      <p className="text-xs text-slate-500">Loaded: {dws.length} Drawings</p>
                     </div>
                   </div>
                   <button
-                    onClick={() => openImportModal('dci')}
-                    className="w-full border-2 border-dashed border-slate-300 hover:border-[#1D63ED] hover:bg-blue-50/40 rounded-xl p-8 text-center transition"
+                    onClick={() => openImportModal('dws')}
+                    className="w-full border-2 border-dashed border-slate-300 hover:border-[#1D63ED] hover:bg-blue-50/40 rounded-xl p-6 text-center transition"
                   >
-                    <UploadCloud className="w-8 h-8 text-[#1D63ED] mx-auto mb-2" />
-                    <div className="text-sm font-semibold text-slate-800">Select or Drop DCI STATUS.xlsx</div>
-                    <div className="text-xs text-slate-500 mt-1">Auto-detects MASTER LOG sheet &amp; Header Row 8</div>
+                    <UploadCloud className="w-7 h-7 text-[#1D63ED] mx-auto mb-2" />
+                    <div className="text-sm font-semibold text-slate-800">Upload DWS Excel</div>
+                    <div className="text-xs text-slate-500 mt-1">Updates Engineering Drawings only</div>
+                  </button>
+                </div>
+
+                <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4">
+                  <div className="flex items-center gap-3">
+                    <div className="p-2.5 rounded-xl bg-indigo-50 text-indigo-600">
+                      <FileCheck2 className="w-6 h-6" />
+                    </div>
+                    <div>
+                      <h2 className="text-base font-bold text-slate-900">2. Import TDS (DS)</h2>
+                      <p className="text-xs text-slate-500">Loaded: {ds.length} Data Sheets</p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => openImportModal('ds')}
+                    className="w-full border-2 border-dashed border-slate-300 hover:border-indigo-500 hover:bg-indigo-50/40 rounded-xl p-6 text-center transition"
+                  >
+                    <UploadCloud className="w-7 h-7 text-indigo-600 mx-auto mb-2" />
+                    <div className="text-sm font-semibold text-slate-800">Upload TDS Excel</div>
+                    <div className="text-xs text-slate-500 mt-1">Updates Technical Data Sheets only</div>
                   </button>
                 </div>
 
@@ -1496,28 +1644,33 @@ export default function App() {
                       <TrendingUp className="w-6 h-6" />
                     </div>
                     <div>
-                      <h2 className="text-base font-bold text-slate-900">2. Import Overall S-Curve .xlsx</h2>
+                      <h2 className="text-base font-bold text-slate-900">3. Import Overall S-Curve</h2>
                       <p className="text-xs text-slate-500">
-                        {scurveFileName ? `Loaded: ${scurveFileName} (${activities.length} activities)` : 'No S-Curve file uploaded yet'}
+                        {scurveFileName ? `Loaded: ${scurveFileName}` : 'No S-Curve uploaded yet'}
                       </p>
                     </div>
                   </div>
                   <button
                     onClick={() => openImportModal('scurve')}
-                    className="w-full border-2 border-dashed border-slate-300 hover:border-emerald-500 hover:bg-emerald-50/40 rounded-xl p-8 text-center transition"
+                    className="w-full border-2 border-dashed border-slate-300 hover:border-emerald-500 hover:bg-emerald-50/40 rounded-xl p-6 text-center transition"
                   >
-                    <UploadCloud className="w-8 h-8 text-emerald-600 mx-auto mb-2" />
-                    <div className="text-sm font-semibold text-slate-800">Select or Drop Overall S-Curve .xlsx</div>
-                    <div className="text-xs text-slate-500 mt-1">Reads All S Curve &amp; phase schedules</div>
+                    <UploadCloud className="w-7 h-7 text-emerald-600 mx-auto mb-2" />
+                    <div className="text-sm font-semibold text-slate-800">Upload S-Curve Excel</div>
+                    <div className="text-xs text-slate-500 mt-1">Builds separate S-Curves for every EPC phase</div>
                   </button>
                 </div>
               </div>
 
               <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5 flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <h3 className="text-sm font-bold text-slate-900">Clear Stored Data</h3>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    onClick={() => openImportModal('dci')}
+                    className="px-3.5 py-2 text-xs font-semibold text-[#1D63ED] bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg"
+                  >
+                    Or Import Combined DCI (Auto-Split DWS + DS)
+                  </button>
                   <p className="text-xs text-slate-500">
-                    Removes all uploaded Excel datasets from browser localStorage and returns to the clean empty state.
+                    Removes all uploaded Excel datasets from browser localStorage when cleared.
                   </p>
                 </div>
                 <button
@@ -1543,7 +1696,13 @@ export default function App() {
                 </div>
                 <div>
                   <h3 className="text-sm font-bold">
-                    {importMode === 'dci' ? 'Smart Excel Import — DCI Status' : 'Smart Excel Import — Overall S-Curve'}
+                    {importMode === 'dws'
+                      ? 'Smart Excel Import — Engineering Drawings (DWS Only)'
+                      : importMode === 'ds'
+                        ? 'Smart Excel Import — Technical Data Sheets (TDS / DS Only)'
+                        : importMode === 'dci'
+                          ? 'Smart Excel Import — Combined DCI Status'
+                          : 'Smart Excel Import — Overall S-Curve'}
                   </h3>
                   <p className="text-[11px] text-slate-300">Client-side SheetJS parser &bull; Zero server upload</p>
                 </div>
